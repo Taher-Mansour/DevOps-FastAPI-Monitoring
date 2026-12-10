@@ -1,0 +1,18 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: fastapi-monitor
+  namespace: fastapi-app
+  labels:
+    release: monitoring
+spec:
+  selector:
+    matchLabels:
+      app: fastapi              # matches the label of the Service "fastapi-service"
+  namespaceSelector:
+    matchNames:
+      - fastapi-app
+  endpoints:
+    - port: http                # name of the Service port
+      path: /metrics
+      interval: 15s

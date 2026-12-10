@@ -1,0 +1,147 @@
+# In-cluster traffic generator (re-uses the application image, no extra download).
+# Because every request opens a NEW connection, kube-proxy spreads the traffic
+# across all FastAPI pods -> visible per pod in Grafana.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: load-script
+  namespace: fastapi-app
+data:
+  load.py: |
+    import json
+    import os
+    import random
+    import time
+    import urllib.error
+    import urllib.request
+
+    BASE = os.environ.get("TARGET", "http://fastapi-service")
+    MODE = os.environ.get("MODE", "normal")            # normal | cpu
+    SLEEP = float(os.environ.get("SLEEP", "0.1"))
+    ERROR_PERCENT = float(os.environ.get("ERROR_PERCENT", "0"))  # % of /error calls
+
+
+    def call(method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            BASE + path, data=data, method=method,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                resp.read()
+        except urllib.error.HTTPError:
+            pass  # 4xx / 5xx are expected, they are what we want to observe
+        except Exception as exc:
+            print("request failed:", exc, flush=True)
+
+
+    ACTIONS = [
+        lambda: call("GET", "/"),
+        lambda: call("GET", "/greeting?name=k8s"),
+        lambda: call("GET", "/addition?a=3&b=4"),
+        lambda: call("POST", "/multiply?a=6&b=7"),
+        lambda: call("POST", "/divide", {"a": 10, "b": 2}),
+        lambda: call("PUT", "/update/2", {"name": "renamed"}),
+    ]
+
+    print("load generator started: mode=%s sleep=%s error%%=%s" % (MODE, SLEEP, ERROR_PERCENT), flush=True)
+    while True:
+        if MODE == "cpu":
+            call("GET", "/cpu?n=2000000")
+        else:
+            roll = random.random() * 100
+            if roll < ERROR_PERCENT:
+                call("GET", "/error")                              # 500
+            elif roll > 97:
+                call("POST", "/divide", {"a": 1, "b": 0})          # 400
+            else:
+                random.choice(ACTIONS)()
+        time.sleep(SLEEP)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load-generator
+  namespace: fastapi-app
+  labels:
+    app: load-generator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: load-generator
+  template:
+    metadata:
+      labels:
+        app: load-generator
+    spec:
+      containers:
+        - name: load
+          image: fastapi-app:1.0
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/scripts/load.py"]
+          env:
+            - name: MODE
+              value: "normal"
+            - name: SLEEP
+              value: "0.1"
+            - name: ERROR_PERCENT
+              value: "0"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 96Mi
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+      volumes:
+        - name: script
+          configMap:
+            name: load-script
+---
+# Heavy CPU traffic, used for the autoscaling demo. Starts at 0 replicas.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load-cpu
+  namespace: fastapi-app
+  labels:
+    app: load-cpu
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: load-cpu
+  template:
+    metadata:
+      labels:
+        app: load-cpu
+    spec:
+      containers:
+        - name: load
+          image: fastapi-app:1.0
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/scripts/load.py"]
+          env:
+            - name: MODE
+              value: "cpu"
+            - name: SLEEP
+              value: "0.05"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 96Mi
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+      volumes:
+        - name: script
+          configMap:
+            name: load-script
